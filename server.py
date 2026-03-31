@@ -18,26 +18,41 @@ async def archivate(request):
     if not os.path.exists(archive_path):
         raise HTTPNotFound(text='Архив не существует или был удален')
 
-    response = web.StreamResponse()
-    response.headers['Content-Disposition'] = f'attachment; filename="{archive_hash}.zip"'
+    response = web.StreamResponse(
+        headers={
+            'Content-Disposition': f'attachment; filename="{archive_hash}.zip"',
+            'Content-Type': 'application/zip',
+        }
+    )
     await response.prepare(request)
 
-    process = await asyncio.create_subprocess_exec('zip',
-                                                   *['-r', '-', archive_hash],
-                                                   cwd=photos_path,
-                                                   stdout=asyncio.subprocess.PIPE,
-                                                   stderr=asyncio.subprocess.PIPE)
+    process = await asyncio.create_subprocess_exec(
+        'zip',
+        '-r',
+        '-',
+        archive_hash,
+        cwd=photos_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
     try:
         while True:
             archive_chunk = await process.stdout.read(CHUNK_SIZE)
-            await response.write(archive_chunk)
             if not archive_chunk:
                 break
+
+            if request.app.args.logging:
+                logging.info('Sending archive chunk ...')
+
+            await response.write(archive_chunk)
 
             if request.app.args.delay:
                 await asyncio.sleep(1)
 
-    except asyncio.CancelledError:
+        await process.wait()
+
+    except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
         process.kill()
         await process.communicate()
 
@@ -45,8 +60,13 @@ async def archivate(request):
             logging.info('Download was interrupted')
 
         raise
-    finally:
-        return response
+
+    except Exception:
+        process.kill()
+        await process.communicate()
+        raise
+
+    return response
 
 
 async def handle_index_page(request):
@@ -59,7 +79,7 @@ def read_arguments():
     parser = argparse.ArgumentParser(description='Download microservice')
     parser.add_argument('-l', '--logging', action='store_true', help='Enable logging')
     parser.add_argument('-d', '--delay', action='store_true', help='Enable response delay')
-    parser.add_argument('-p', '--path', default="test_photos", help='Photos path')
+    parser.add_argument('-p', '--path', default='test_photos', help='Photos path')
 
     args = parser.parse_args()
     return args
@@ -67,7 +87,9 @@ def read_arguments():
 
 if __name__ == '__main__':
     args = read_arguments()
-    logging.basicConfig(level=logging.INFO)
+
+    if args.logging:
+        logging.basicConfig(level=logging.INFO)
 
     app = web.Application()
     app.args = args
